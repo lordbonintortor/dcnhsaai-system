@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/account-api";
 import { useAccount } from "@/lib/use-account";
 
@@ -12,17 +12,31 @@ type Props = {
 };
 
 type ActivityImage = { src: string; alt: string };
+type Reaction = { count: number; liked: boolean };
 
 export default function ActivityPost({ slug, images }: Props) {
-  const { profile, ready } = useAccount();
-  const [reaction, setReaction] = useState({ count: 0, liked: false });
+  const { profile, officer, ready, error: accountError } = useAccount();
+  const canReact = Boolean(profile || officer);
+  const reactionKey = `${slug}:${profile?.id ?? officer?.name ?? "anonymous"}`;
+  const [state, setState] = useState<{ key: string; value: Reaction | null; error: string }>({ key: "", value: null, error: "" });
+  const reaction = state.key === reactionKey ? state.value : null;
+  const loadError = state.key === reactionKey ? state.error : "";
   const [selectedImage, setSelectedImage] = useState<ActivityImage | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const savingRef = useRef(false);
+  const [saveError, setSaveError] = useState({ key: "", message: "" });
+  const error = accountError || loadError || (saveError.key === reactionKey ? saveError.message : "");
 
   useEffect(() => {
-    void api<{ count: number; liked: boolean }>(`/api/activity-reactions/${slug}`).then(setReaction).catch(() => setError("Reactions are temporarily unavailable."));
-  }, [slug]);
+    if (!ready || accountError) return;
+    const controller = new AbortController();
+    void api<Reaction>(`/api/activity-reactions/${slug}`, "GET", undefined, controller.signal).then(value => {
+      if (!controller.signal.aborted) setState({ key: reactionKey, value, error: "" });
+    }).catch(cause => {
+      if (!controller.signal.aborted) setState({ key: reactionKey, value: null, error: cause instanceof Error ? cause.message : "Reactions are temporarily unavailable. Refresh the page to try again." });
+    });
+    return () => controller.abort();
+  }, [slug, reactionKey, ready, accountError]);
 
   useEffect(() => {
     if (!selectedImage) return;
@@ -34,14 +48,17 @@ export default function ActivityPost({ slug, images }: Props) {
   }, [selectedImage]);
 
   async function toggleLike() {
-    if (!profile) return;
+    if (!canReact || !ready || !reaction || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
-    setError("");
+    setSaveError({ key: reactionKey, message: "" });
     try {
-      setReaction(await api<{ count: number; liked: boolean }>(`/api/activity-reactions/${slug}`, "POST", { reaction: "like" }));
+      const value = await api<Reaction>(`/api/activity-reactions/${slug}`, "POST", { reaction: "like", liked: !reaction.liked });
+      setState(current => current.key === reactionKey ? { key: reactionKey, value, error: "" } : current);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The reaction could not be saved.");
+      setSaveError({ key: reactionKey, message: cause instanceof Error ? cause.message : "The reaction could not be saved." });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -56,12 +73,12 @@ export default function ActivityPost({ slug, images }: Props) {
         ))}
       </div>
       <div className="activity-actions">
-        {profile ? (
-          <button className={`reaction-button${reaction.liked ? " is-liked" : ""}`} type="button" onClick={toggleLike} disabled={saving || !ready}>
-            <span aria-hidden="true">♥</span> {reaction.liked ? "Liked" : "Like"} · {reaction.count}
+        {!ready || canReact || accountError ? (
+          <button className={`reaction-button${reaction?.liked ? " is-liked" : ""}`} type="button" onClick={toggleLike} disabled={saving || !ready || !reaction || Boolean(accountError)} aria-pressed={reaction?.liked ?? false} aria-busy={saving || !ready || (!reaction && !error)}>
+            <span aria-hidden="true">♥</span> {!ready ? "Checking sign-in…" : accountError ? "Sign-in unavailable" : saving ? "Saving…" : reaction ? `${reaction.liked ? "Liked" : "Like"} · ${reaction.count}` : loadError ? "Likes unavailable" : "Loading likes…"}
           </button>
         ) : (
-          <Link className="reaction-button" href="/login">Sign in to like · {reaction.count}</Link>
+          <Link className="reaction-button" href="/login">Sign in to like{reaction ? ` · ${reaction.count}` : ""}</Link>
         )}
       </div>
       {error && <p className="activity-error" role="status">{error}</p>}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { createContext, createElement, useContext, useEffect, useState, type ReactNode } from "react";
 import type { AlumniProfile } from "./alumni-profile";
 import { ACCOUNT_CHANGE_EVENT, api } from "./account-api";
 
@@ -18,21 +18,27 @@ export function useResource<T>(path: string) {
   useEffect(() => {
     let active = true;
     let controller: AbortController | undefined;
-    async function refresh() {
+    async function refresh(force = false) {
+      if (controller && !force) return;
       controller?.abort();
-      controller = new AbortController();
+      const requestController = new AbortController();
+      controller = requestController;
       try {
-        const data = await api<T>(path, "GET", undefined, controller.signal);
-        resourceCache.set(path, data);
-        if (active) setResult({ path, data, ready: true, error: "" });
+        const data = await api<T>(path, "GET", undefined, requestController.signal);
+        if (active && !requestController.signal.aborted && controller === requestController) {
+          resourceCache.set(path, data);
+          setResult({ path, data, ready: true, error: "" });
+        }
       } catch (cause) {
-        if (active && !(cause instanceof DOMException && cause.name === "AbortError")) setResult({ path, ready: true, error: cause instanceof Error ? cause.message : "Unable to load this page." });
+        if (active && !requestController.signal.aborted && controller === requestController) setResult({ path, ready: true, error: cause instanceof Error ? cause.message : "Unable to load this page." });
+      } finally {
+        if (controller === requestController) controller = undefined;
       }
     }
     const onChange = () => {
       resourceCache.delete(path);
       setResult({ path, ready: false, error: "" });
-      void refresh();
+      void refresh(true);
     };
     const onFocus = () => { if (document.visibilityState === "visible") void refresh(); };
     const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(ACCOUNT_CHANGE_EVENT);
@@ -55,9 +61,22 @@ export function useResource<T>(path: string) {
   return result.path === path ? result : { path, ready: false, error: "", data: undefined };
 }
 
-export function useAccount() {
+function useSession() {
   const { data, ready, error } = useResource<{ profile: AlumniProfile | null; officer: { name: string } | null; mustChangePassword: boolean }>("/api/account/session");
   return { profile: data?.profile ?? null, officer: data?.officer ?? null, mustChangePassword: data?.mustChangePassword ?? false, ready, error };
+}
+
+const AccountContext = createContext<ReturnType<typeof useSession> | null>(null);
+
+export function AccountProvider({ children }: { children: ReactNode }) {
+  const account = useSession();
+  return createElement(AccountContext.Provider, { value: account }, children);
+}
+
+export function useAccount() {
+  const account = useContext(AccountContext);
+  if (!account) throw new Error("useAccount requires AccountProvider.");
+  return account;
 }
 
 export function useApplications() {

@@ -6,15 +6,13 @@ function validSlug(slug: string) {
 }
 
 async function reactionState(client: Awaited<ReturnType<typeof backend>>, slug: string, userId?: string) {
-  const { count, error } = await client.from("activity_reactions").select("user_id", { count: "exact", head: true }).eq("activity_slug", slug);
-  if (error) throw error;
-  let liked = false;
-  if (userId) {
-    const { data, error: userError } = await client.from("activity_reactions").select("user_id").eq("activity_slug", slug).eq("user_id", userId).maybeSingle();
-    if (userError) throw userError;
-    liked = Boolean(data);
-  }
-  return { count: count ?? 0, liked };
+  const [total, own] = await Promise.all([
+    client.from("activity_reactions").select("user_id", { count: "exact", head: true }).eq("activity_slug", slug),
+    userId ? client.from("activity_reactions").select("user_id").eq("activity_slug", slug).eq("user_id", userId).maybeSingle() : Promise.resolve({ data: null, error: null }),
+  ]);
+  if (total.error) throw total.error;
+  if (own.error) throw own.error;
+  return { count: total.count ?? 0, liked: Boolean(own.data) };
 }
 
 export async function GET(_: Request, { params }: { params: Promise<{ slug: string }> }) {
@@ -33,17 +31,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ slu
   try {
     const { slug } = await params;
     if (!validSlug(slug)) return json({ error: "Invalid activity." }, 400);
+    const body = await input(request);
+    if (body.reaction !== "like" || (body.liked !== undefined && typeof body.liked !== "boolean")) return json({ error: "Unsupported reaction." }, 400);
     const client = await backend();
     const user = await requireUser(client);
-    const body = await input(request);
-    if (body.reaction !== "like") return json({ error: "Unsupported reaction." }, 400);
-    const existing = await client.from("activity_reactions").select("user_id").eq("activity_slug", slug).eq("user_id", user.id).maybeSingle();
-    if (existing.error) throw existing.error;
-    if (existing.data) {
+    let liked = body.liked;
+    // Retain toggle support for tabs opened before this deployment.
+    if (liked === undefined) {
+      const existing = await client.from("activity_reactions").select("user_id").eq("activity_slug", slug).eq("user_id", user.id).maybeSingle();
+      if (existing.error) throw existing.error;
+      liked = !existing.data;
+    }
+    if (!liked) {
       const { error } = await client.from("activity_reactions").delete().eq("activity_slug", slug).eq("user_id", user.id);
       if (error) throw error;
     } else {
-      const { error } = await client.from("activity_reactions").insert({ activity_slug: slug, user_id: user.id, reaction: "like" });
+      const { error } = await client.from("activity_reactions").upsert({ activity_slug: slug, user_id: user.id, reaction: "like" }, { onConflict: "activity_slug,user_id", ignoreDuplicates: true });
       if (error) throw error;
     }
     return json(await reactionState(client, slug, user.id));

@@ -6,15 +6,34 @@ import type { OfficerDecision } from "./application-review";
 export const ACCOUNT_CHANGE_EVENT = "dcnhsaai-account-change";
 
 export async function api<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(path, {
-    method, credentials: "same-origin", cache: "no-store", signal,
-    ...(body !== undefined ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
-  });
-  let data;
-  try { data = await response.json(); }
-  catch { throw new Error("The service returned an unexpected response. Please try again."); }
-  if (!response.ok) throw new Error(data.error || "The request could not be completed. Please try again.");
-  return data as T;
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 20_000);
+  try {
+    const response = await fetch(path, {
+      method, credentials: "same-origin", cache: "no-store", signal: controller.signal,
+      ...(body !== undefined ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
+    let data;
+    try { data = await response.json(); }
+    catch (cause) {
+      if (controller.signal.aborted) throw cause;
+      throw new Error("The service returned an unexpected response. Please try again.");
+    }
+    if (!response.ok) throw new Error(data?.error || "The request could not be completed. Please try again.");
+    return data as T;
+  } catch (cause) {
+    if (timedOut) throw new Error(method === "GET"
+      ? "The request timed out. Check your connection and refresh the page."
+      : "The request timed out. Refresh the page to check whether your change was saved before trying again.");
+    throw cause;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
 }
 
 function notifyAccountChange() {
